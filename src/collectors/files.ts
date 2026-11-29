@@ -59,7 +59,8 @@ function inventory(ctx: AppContext, root: ProjectRoot, nested: ProjectRoot[]): {
   return { candidates, ignored };
 }
 function readCandidate(ctx: AppContext, root: ProjectRoot, candidate: Candidate): Pick<FileRevision, 'content' | 'sha256' | 'unavailableReason'> {
-  const decision = captureDecision(root, candidate.path, policyFor(ctx));
+  // O inventário desta mesma passada já aplicou check-ignore a todos os nomes: sem novo `git` por arquivo lido.
+  const decision = captureDecision(root, candidate.path, policyFor(ctx), { gitChecked: true });
   if (!decision.metadata) throw new DomainError('FILE_POLICY_CHANGED');
   if (candidate.size > 2 * 1024 * 1024) return { sha256: null, unavailableReason: 'too-large' };
   const full = join(root.path, candidate.path); const descriptor = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -71,7 +72,7 @@ function readCandidate(ctx: AppContext, root: ProjectRoot, candidate: Candidate)
     const bytes = buffer.subarray(0, length);
     const after = fstatSync(descriptor, { bigint: true });
     const current = lstatSync(full, { bigint: true });
-    if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || current.dev !== after.dev || current.ino !== after.ino || current.mtimeNs !== after.mtimeNs || bytes.length !== candidate.size || !captureDecision(root, candidate.path, policyFor(ctx)).metadata || !inside(root.path, realpathSync(full))) throw new DomainError('FILE_CHANGED_DURING_READ');
+    if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || current.dev !== after.dev || current.ino !== after.ino || current.mtimeNs !== after.mtimeNs || bytes.length !== candidate.size || !captureDecision(root, candidate.path, policyFor(ctx), { gitChecked: true }).metadata || !inside(root.path, realpathSync(full))) throw new DomainError('FILE_CHANGED_DURING_READ');
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     if (bytes.some((byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13) || decision.reason === 'binary') return { sha256, unavailableReason: 'binary' };
     try { return { sha256, content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), unavailableReason: null }; }
@@ -129,27 +130,60 @@ export async function reconcileRoot(ctx: AppContext, input: ProjectRoot, observa
   } catch (error) { const code = error instanceof DomainError ? error.code : 'FILE_SCAN_FAILED'; gap(ctx, root.id!, code); throw new DomainError(code, 503); }
 }
 
+/** Reconciliação periódica é só rede de segurança: o watcher captura as mudanças. Antes era 30 s por raiz. */
+const reconcileIntervalMs = 300_000;
+/** Intervalo mínimo entre reconciliações disparadas pelo watcher na mesma raiz (builds/testes gravam sem parar). */
+const watchMinGapMs = 5_000;
+const watchDebounceMs = 1_000;
+/** Lote só com caminhos ignorados pelo Git (saída de build, caches) não muda o inventário: dispensa a varredura. */
+function onlyIgnored(root: ProjectRoot, names: string[]) {
+  if (names.length > 500) return false;
+  try { return git(root.path, ['check-ignore', '--no-index', '-z', '--stdin'], `${names.join('\0')}\0`).split('\0').filter(Boolean).length === names.length; }
+  catch { return false; }
+}
+
 export async function watchRoot(ctx: AppContext, input: ProjectRoot, owner?: string): Promise<() => Promise<void>> {
   const root = localRoot(ctx, input.id); let watcher: FSWatcher | undefined; let timer: ReturnType<typeof setTimeout> | undefined; let stopped = false;
   const previous = ctx.db.get<{ scanned_at: string | null }>('SELECT scanned_at FROM file_scans WHERE root_id = ?', root.id!);
-  if (previous?.scanned_at && Date.now() - Date.parse(previous.scanned_at) > 30_000) gap(ctx, root.id!, 'FILE_OBSERVATION_GAP');
+  // Parada normal já registra FILE_OBSERVER_STOPPED; aqui cobre queda abrupta maior que um ciclo de reconciliação.
+  if (previous?.scanned_at && Date.now() - Date.parse(previous.scanned_at) > reconcileIntervalMs + 60_000) gap(ctx, root.id!, 'FILE_OBSERVATION_GAP');
   const owns = () => !owner || ctx.db.get<{ owner: string | null }>('SELECT owner FROM file_scans WHERE root_id = ?', root.id!)?.owner === owner;
   await reconcileRoot(ctx, root);
   const reconcile = () => { if (!stopped && owns()) { if (owner) ctx.db.run('UPDATE file_scans SET lease_ms = ? WHERE root_id = ? AND owner = ?', Date.now() + 120_000, root.id!, owner); void reconcileRoot(ctx, root).catch(() => {}); } };
+  let changed = new Set<string>(); let unknown = false; let lastWatchRun = 0;
+  const fire = () => {
+    timer = undefined;
+    if (stopped || !owns()) return;
+    const wait = lastWatchRun + watchMinGapMs - Date.now();
+    if (wait > 0) { timer = setTimeout(fire, wait); timer.unref(); return; }
+    // Mudanças dentro de raízes aninhadas são da outra raiz (que tem watcher próprio): numa pasta-mãe sem Git,
+    // cada gravação num repositório filho disparava a varredura completa da pasta-mãe.
+    const nested = listProjects(ctx).flatMap((p) => p.roots).filter((r) => r.deviceId === root.deviceId && r.path !== root.path && inside(root.path, r.path));
+    const names = [...changed].filter((name) => !nested.some((r) => inside(r.path, join(root.path, name)))); const any = unknown; changed = new Set(); unknown = false;
+    if (!any && (!names.length || onlyIgnored(root, names))) return;
+    lastWatchRun = Date.now();
+    void reconcileRoot(ctx, root, 'watch').catch(() => {});
+  };
   const startWatcher = () => {
     if (stopped || watcher) return;
     try {
       watcher = watch(root.path, { recursive: true, persistent: false }, (_event, filename) => {
-        if (!owns()) return;
         if (filename && !gitPathAllowed(String(filename), policyFor(ctx))) return;
+        if (filename) changed.add(String(filename)); else unknown = true;
         if (timer) clearTimeout(timer);
-        timer = setTimeout(() => { if (!stopped && owns()) void reconcileRoot(ctx, root, 'watch').catch(() => {}); }, 500); timer.unref();
+        timer = setTimeout(fire, watchDebounceMs); timer.unref();
       });
       watcher.on('error', () => { watcher?.close(); watcher = undefined; if (!stopped) gap(ctx, root.id!, 'FILE_WATCHER_GAP'); });
     } catch { gap(ctx, root.id!, 'FILE_WATCHER_UNAVAILABLE'); }
   };
   startWatcher();
-  const interval = setInterval(() => { reconcile(); startWatcher(); }, 30_000); interval.unref();
+  // Tique de 30 s barato (uma consulta): varredura completa só com lote pendente ou última varredura há 5 min.
+  const interval = setInterval(() => {
+    startWatcher();
+    const scan = ctx.db.get<{ scanned_at: string | null; pending: number }>('SELECT scanned_at, pending FROM file_scans WHERE root_id = ?', root.id!);
+    if (scan?.pending || !scan?.scanned_at || Date.now() - Date.parse(scan.scanned_at) >= reconcileIntervalMs) reconcile();
+    else if (owner && !stopped) ctx.db.run('UPDATE file_scans SET lease_ms = ? WHERE root_id = ? AND owner = ?', Date.now() + 120_000, root.id!, owner);
+  }, 30_000); interval.unref();
   return async () => { stopped = true; watcher?.close(); clearInterval(interval); if (timer) clearTimeout(timer); if (owns()) { try { await reconcileRoot(ctx, root); } catch { /* Diagnóstico persistido. */ } gap(ctx, root.id!, 'FILE_OBSERVER_STOPPED'); } };
 }
 

@@ -8,6 +8,7 @@ import { selectedProjects, validateFilter } from '../core/filters.js';
 
 const execute = promisify(execFile);
 const shaPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const gitIntervalMs = 60_000;
 async function git(path: string, args: string[]) {
   const result = await execute('git', ['--no-pager', '--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', path, ...args], { encoding: 'utf8', timeout: 15_000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
   return result.stdout;
@@ -29,6 +30,12 @@ export async function scanCommits(ctx: AppContext, input: ProjectRoot): Promise<
       const [name, sha] = line.split('\0'); return { name: name!, sha: sha! };
     });
     if (head) refs.push({ name: 'HEAD', sha: head });
+    // Alcançabilidade depende só de refs + HEAD: sem mudança (e sem lote pendente), nada a varrer nem regravar.
+    const last = ctx.db.get<{ refs: string | null; pending: number; error: string | null; cursor: string | null }>('SELECT refs, pending, error, cursor FROM git_scans WHERE root_id = ?', root.id);
+    if (last && !last.pending && !last.error && last.refs === JSON.stringify(refs) && (last.cursor ?? '') === head) {
+      ctx.db.run('UPDATE git_scans SET scanned_at = ?, next_scan_ms = ? WHERE root_id = ?', new Date().toISOString(), Date.now() + gitIntervalMs, root.id);
+      return { inserted: 0, cursor: head };
+    }
     const hashes = (await git(root.path, ['rev-list', '--all', ...(head ? ['HEAD'] : [])])).split('\n').filter(Boolean);
     if (hashes.some((sha) => !shaPattern.test(sha))) throw new DomainError('GIT_OUTPUT_INVALID');
     const known = new Set(ctx.db.all<{ sha: string }>('SELECT c.sha FROM git_commits c JOIN git_observations o ON o.commit_id = c.id WHERE o.root_id = ?', root.id).map((r) => r.sha));
@@ -62,7 +69,7 @@ export async function scanCommits(ctx: AppContext, input: ProjectRoot): Promise<
         ctx.db.run('UPDATE git_observations SET reachable = ?, observed_at = ? WHERE root_id = ? AND commit_id = ?', Number(reachable.has(row.sha)), at, root.id!, row.id);
       }
       const pending = missing.length > records.length;
-      ctx.db.run('INSERT INTO git_scans(root_id, scanned_at, next_scan_ms, cursor, pending, error, refs) VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(root_id) DO UPDATE SET scanned_at = excluded.scanned_at, next_scan_ms = excluded.next_scan_ms, cursor = excluded.cursor, pending = excluded.pending, error = NULL, refs = excluded.refs', root.id!, at, Date.now() + (pending ? 1000 : 30_000), head, Number(pending), JSON.stringify(refs));
+      ctx.db.run('INSERT INTO git_scans(root_id, scanned_at, next_scan_ms, cursor, pending, error, refs) VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(root_id) DO UPDATE SET scanned_at = excluded.scanned_at, next_scan_ms = excluded.next_scan_ms, cursor = excluded.cursor, pending = excluded.pending, error = NULL, refs = excluded.refs', root.id!, at, Date.now() + (pending ? 1000 : gitIntervalMs), head, Number(pending), JSON.stringify(refs));
     });
     return { inserted, cursor: head };
   } catch (error) {

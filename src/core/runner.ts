@@ -20,9 +20,17 @@ export async function runAgent(ctx: AppContext, central: boolean, signal: AbortS
   log(ctx, 'started'); let lastError = '';
   const stopFocus = central ? startFocusObserver(ctx) : undefined;
   while (!signal.aborted) {
+    // Ciclo de 1 s só com fila em andamento; ocioso, 5 s. Git, arquivos e remoto têm agenda própria (next_scan_ms/lease).
+    let busy = false;
     try {
-      if (central) { synchronize(ctx); await syncScheduledHosts(ctx, signal); }
-      else drainQueue(ctx);
+      const queue = central ? synchronize(ctx) : drainQueue(ctx);
+      busy = queue.inserted + queue.duplicates > 0 || queue.pending > 0;
+      if (central) {
+        await syncScheduledHosts(ctx, signal);
+        // Remoto com mais páginas reagenda em 1 s: mantém o ritmo rápido até esvaziar.
+        const next = ctx.db.get<{ at: number | null }>('SELECT min(next_sync_ms) AS at FROM remote_hosts WHERE enabled = 1')?.at;
+        if (next !== null && next !== undefined && next <= Date.now() + 1000) busy = true;
+      }
       await pollGit(ctx);
       await pollFiles(ctx);
       scheduledRetention(ctx);
@@ -33,7 +41,7 @@ export async function runAgent(ctx: AppContext, central: boolean, signal: AbortS
     }
     if (!signal.aborted) await new Promise<void>((resolve) => {
       const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
-      const timer = setTimeout(done, 1000); signal.addEventListener('abort', done, { once: true });
+      const timer = setTimeout(done, busy ? 1000 : 5000); signal.addEventListener('abort', done, { once: true });
     });
   }
   await stopFocus?.();

@@ -97,3 +97,23 @@ test('observadores concorrentes: lease entre painel e serviço, transferência e
     assert.equal(getFileHistory(f.ctx, root.id!, 'único.txt').length, 1);
   } finally { await stopFiles(f.ctx); await stopFiles(other); await other.shutdown(); await f.close(); }
 });
+
+test('watcher: gravação em raiz aninhada não varre a pasta-mãe; gravação na mãe continua capturada', async () => {
+  const f = await fixture(); let stop: (() => Promise<void>) | undefined;
+  try {
+    const root = listProjects(f.ctx)[0]!.roots[0]!;
+    const nested = join(f.root, 'filho'); await mkdir(nested);
+    registerProjectRoot(f.ctx, { path: nested, projectName: 'Filho', deviceId: f.ctx.config.deviceId });
+    stop = await watchRoot(f.ctx, root);
+    const scanned = () => f.ctx.db.get<{ scanned_at: string }>('SELECT scanned_at FROM file_scans WHERE root_id = ?', root.id!)!.scanned_at;
+    const before = scanned();
+    await writeFile(join(nested, 'do-filho.txt'), 'filho');
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.equal(scanned(), before);
+    await writeFile(join(f.root, 'da-mae.txt'), 'mãe');
+    const deadline = Date.now() + 10_000;
+    while (!getFileHistory(f.ctx, root.id!, 'da-mae.txt').length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(getFileHistory(f.ctx, root.id!, 'da-mae.txt').length, 1);
+    assert.equal(getFileHistory(f.ctx, root.id!, 'filho/do-filho.txt').length, 0);
+  } finally { await stop?.(); await f.close(); }
+});
