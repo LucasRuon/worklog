@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { openStore } from '../../src/core/context.js';
 import { registerProjectRoot } from '../../src/core/projects.js';
+import { setRootEnabled } from '../../src/core/configuration.js';
 import { registerSource } from '../../src/collectors/source-config.js';
 import { configureClaudeHooks } from '../../src/cli/hooks.js';
 import { normalizeClaude, queueClaude, drainQueue } from '../../src/collectors/claude.js';
@@ -85,11 +86,44 @@ test('Fila: conflito de identidade rejeita só o arquivo e a projeção incremen
     assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'depois' }), 1);
     const drained = drainQueue(ctx);
     assert.equal(drained.inserted, 2); assert.equal(drained.rejected, 1); assert.equal(drained.pending, 0);
-    assert.equal((await readdir(queue)).filter((name) => name.endsWith('.json.rejected')).length, 1);
+    assert.equal((await readdir(join(queue, 'rejected'))).filter((name) => name.endsWith('.json.rejected')).length, 1);
+    assert.equal((await readdir(queue)).some((name) => name.endsWith('.rejected')), false);
     assert.equal(ctx.db.get<{ n: number }>('SELECT count(*) n FROM events')!.n, 3);
     assert.equal(projected(), 2);
     synchronize(ctx); assert.equal(projected(), 0);
     assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'terceiro' }), 1);
     synchronize(ctx); assert.equal(projected(), 0);
+  } finally { await ctx.shutdown(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('Fila: raiz pausada não trava a fila nem conta como pendente; rejeitados antigos vão para a subpasta', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'worklog-pausa-'));
+  const dataDir = join(directory, 'data');
+  const ativo = join(directory, 'ativo'); const pausado = join(directory, 'pausado');
+  for (const path of [ativo, pausado]) { await mkdir(path, { recursive: true }); execFileSync('git', ['init', '-q', path]); }
+  let ctx = await openStore(dataDir);
+  const source = { id: randomUUID(), deviceId: ctx.config.deviceId, installationId: ctx.config.installationId, tool: 'claude' as const, profile: 'test', configPath: join(directory, 'settings.json'), version: '2.1.318', enabled: true };
+  registerProjectRoot(ctx, { projectName: 'Ativo', deviceId: ctx.config.deviceId, path: ativo });
+  registerProjectRoot(ctx, { projectName: 'Pausado', deviceId: ctx.config.deviceId, path: pausado });
+  registerSource(ctx, source);
+  await ctx.shutdown();
+  try {
+    const base = { session_id: 'sessao', timestamp: '2026-11-23T13:00:00.000Z', hook_event_name: 'SessionStart', source: 'startup' };
+    const queue = join(dataDir, 'queue');
+    // Eventos da raiz enfileirados antes da pausa ficam na frente da fila.
+    for (let i = 0; i < 5; i++) { assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: pausado, event_id: `p${i}` }), 1); await new Promise((resolve) => setTimeout(resolve, 2)); }
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: ativo, event_id: 'a0' }), 1);
+    await writeFile(join(queue, '1-1-legado.json.rejected'), '{}');
+    ctx = await openStore(dataDir);
+    const rootId = ctx.db.get<{ id: string }>("SELECT id FROM project_roots WHERE path LIKE '%/pausado'")!.id;
+    setRootEnabled(ctx, rootId, false);
+    // Lote mínimo (4) menor que a quantidade de arquivos pausados na frente: o evento ativo ainda precisa entrar.
+    const drained = drainQueue(ctx, 4);
+    assert.equal(drained.inserted, 1); assert.equal(drained.pending, 0); assert.equal(drained.rejected, 1);
+    assert.equal((await readdir(queue)).filter((name) => name.endsWith('.json')).length, 5);
+    assert.deepEqual(await readdir(join(queue, 'rejected')), ['1-1-legado.json.rejected']);
+    setRootEnabled(ctx, rootId, true);
+    const resumed = drainQueue(ctx);
+    assert.equal(resumed.inserted, 5); assert.equal(resumed.pending, 0);
   } finally { await ctx.shutdown(); await rm(directory, { recursive: true, force: true }); }
 });

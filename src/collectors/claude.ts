@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertRecord, exactKeys, utc, DomainError, type AppContext, type EventInput, type SourceRegistration, type ProjectRoot } from '../core/contracts.js';
 import { normalizeEvent } from '../core/policy.js';
@@ -101,20 +101,45 @@ export function queueClaude(dataDir: string, sourceId: string, raw: unknown): nu
   } catch { return 0; }
 }
 
+/**
+ * Rejeitados ficam em `queue/rejected/` (evidência): na pasta da fila, milhares deles eram relidos a cada ciclo do
+ * agente. A contagem só muda quando a pasta muda, então é refeita apenas quando o mtime dela mudar.
+ */
+const rejectedCounts = new Map<string, { mtimeMs: number; count: number }>();
+function reject(directory: string, name: string) {
+  const target = join(directory, 'rejected'); mkdirSync(target, { recursive: true, mode: 0o700 });
+  try { renameSync(join(directory, name), join(target, name.endsWith('.rejected') ? name : `${name}.rejected`)); return 1; }
+  catch (missing) { if ((missing as NodeJS.ErrnoException).code !== 'ENOENT') throw missing; return 0; }
+}
+function countRejected(directory: string) {
+  const target = join(directory, 'rejected');
+  let mtimeMs: number;
+  try { mtimeMs = statSync(target).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+  const cached = rejectedCounts.get(target);
+  if (cached?.mtimeMs === mtimeMs) return cached.count;
+  const count = readdirSync(target).filter((name) => name.endsWith('.json.rejected')).length;
+  rejectedCounts.set(target, { mtimeMs, count }); return count;
+}
+
 export function drainQueue(ctx: AppContext, limit = 500): { inserted: number; duplicates: number; rejected: number; pending: number } {
   if (!Number.isInteger(limit) || limit < 4 || limit > 500) throw new Error('Limite da fila inválido.');
   const directory = join(ctx.config.dataDir, 'queue');
-  let files: string[]; let rejected = 0;
+  let files: string[];
   try {
     const entries = readdirSync(directory);
-    rejected = entries.filter((name) => name.endsWith('.json.rejected')).length;
+    // Rejeitados de versões anteriores, gravados na própria pasta da fila: migração única para a subpasta.
+    for (const name of entries) if (name.endsWith('.json.rejected')) reject(directory, name);
     files = entries.filter((name) => /^\d+-\d+-[a-f0-9-]+\.json$/.test(name)).sort();
   }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { inserted: 0, duplicates: 0, rejected: 0, pending: 0 }; throw error; }
   let inserted = 0; let duplicates = 0;
-  let processedFiles = 0; let processedEvents = 0;
+  let processedFiles = 0; let processedEvents = 0; let held = 0; let visited = 0;
   const discovered = new Set<string>();
-  for (const name of files.slice(0, limit)) {
+  for (const name of files) {
+    // Arquivos de raiz pausada ficam na fila até a raiz voltar, mas não ocupam o lote nem contam como pendentes:
+    // antes, 500 deles na frente travavam a fila e mantinham o agente no ciclo rápido de 1 s.
+    if (visited - held >= limit) break;
+    visited++;
     const path = join(directory, name);
     let events: EventInput[];
     try {
@@ -122,7 +147,7 @@ export function drainQueue(ctx: AppContext, limit = 500): { inserted: number; du
       if (value.schemaVersion !== 1 || !Array.isArray(value.events) || value.events.length < 1 || value.events.length > 4) throw new Error('Invalid queue');
       events = value.events as EventInput[];
       events.forEach((event) => validateEvent(event));
-      if (events.some((event) => { const match = event.cwd ? resolveProject(ctx, event.deviceId, event.cwd) : null; return match?.state === 'unassigned' && match.reason === 'paused'; })) continue;
+      if (events.some((event) => { const match = event.cwd ? resolveProject(ctx, event.deviceId, event.cwd) : null; return match?.state === 'unassigned' && match.reason === 'paused'; })) { held++; continue; }
       if (value.roots !== undefined) {
         if (!Array.isArray(value.roots) || value.roots.length > 4) throw new Error('Invalid captured roots');
         for (const hint of value.roots) {
@@ -138,9 +163,7 @@ export function drainQueue(ctx: AppContext, limit = 500): { inserted: number; du
         if (!event.cwd || resolveProject(ctx, event.deviceId, event.cwd).state !== 'matched') throw new Error('Unauthorized queue');
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        try { renameSync(path, `${path}.rejected`); rejected++; } catch (missing) { if ((missing as NodeJS.ErrnoException).code !== 'ENOENT') throw missing; }
-      }
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reject(directory, name);
       processedFiles++; continue;
     }
     if (processedEvents + events.length > limit) break;
@@ -159,11 +182,12 @@ export function drainQueue(ctx: AppContext, limit = 500): { inserted: number; du
       }
     }
     if (conflicts || invalid) {
-      try { renameSync(path, `${path}.rejected`); rejected++; } catch (missing) { if ((missing as NodeJS.ErrnoException).code !== 'ENOENT') throw missing; }
+      reject(directory, name);
       processedFiles++; processedEvents += events.length; continue;
     }
     try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     processedFiles++; processedEvents += events.length;
   }
-  return { inserted, duplicates, rejected, pending: files.length - processedFiles };
+  const remaining = files.length - visited;
+  return { inserted, duplicates, rejected: countRejected(directory), pending: remaining + (visited - held - processedFiles) };
 }

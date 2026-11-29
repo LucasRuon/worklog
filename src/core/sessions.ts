@@ -16,9 +16,31 @@ export function orderEvents(events: WorkEvent[]) {
   return events.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || (priority[a.type] ?? 4) - (priority[b.type] ?? 4) || a.originSeq - b.originSeq || a.eventId.localeCompare(b.eventId));
 }
 
+/**
+ * Assinatura das raízes (caminho, ativa): mudou → o projeto das sessões antigas pode ter mudado, e a fonte inteira é
+ * reprojetada como antes. Sem mudança, só as sessões que receberam eventos novos são relidas e recalculadas.
+ */
+const rootsSeen = new WeakMap<AppContext, string>();
+function rootsSignature(ctx: AppContext) {
+  return ctx.db.get<{ s: string | null }>("SELECT group_concat(id || ':' || path || ':' || enabled, '|') AS s FROM (SELECT id, path, enabled FROM project_roots ORDER BY id)")?.s ?? '';
+}
+
 export function projectSessions(ctx: AppContext, events: WorkEvent[]) {
   const sources = new Set(events.filter((event) => event.nativeSessionId).map((event) => event.sourceId));
   if (events.length === 0) return;
+  const signature = rootsSignature(ctx); const full = rootsSeen.get(ctx) !== signature;
+  // Sessões tocadas, por fonte: id nativo da sessão (consulta indexada) e id da sessão projetada (com o agente).
+  const touched = new Map<string, Map<string, Set<string>>>();
+  for (const event of events) {
+    if (!event.nativeSessionId || event.tool === 'focus') continue;
+    const bySession = touched.get(event.sourceId) ?? new Map<string, Set<string>>(); touched.set(event.sourceId, bySession);
+    const ids = bySession.get(event.nativeSessionId) ?? new Set<string>(); bySession.set(event.nativeSessionId, ids); ids.add(sessionId(event));
+  }
+  const sessionEvents = (sourceId: string) => {
+    if (full) return ctx.db.all<{ document: string }>('SELECT document FROM events WHERE source_id = ? ORDER BY origin_seq', sourceId);
+    return [...(touched.get(sourceId)?.keys() ?? [])].flatMap((nativeSessionId) => ctx.db.all<{ document: string }>("SELECT document FROM events INDEXED BY events_session WHERE source_id = ? AND json_extract(document, '$.nativeSessionId') = ? ORDER BY origin_seq", sourceId, nativeSessionId));
+  };
+  const wanted = (sourceId: string, id: string, nativeSessionId: string) => full || touched.get(sourceId)?.get(nativeSessionId)?.has(id) === true;
   ctx.db.transaction(() => {
     for (const event of events) {
       const match = event.cwd ? resolveProject(ctx, event.deviceId, event.cwd, true) : { state: 'unassigned' as const, reason: 'no-cwd' };
@@ -26,10 +48,11 @@ export function projectSessions(ctx: AppContext, events: WorkEvent[]) {
     }
     for (const sourceId of sources) {
       const groups = new Map<string, WorkEvent[]>();
-      for (const row of ctx.db.all<{ document: string }>('SELECT document FROM events WHERE source_id = ? ORDER BY origin_seq', sourceId)) {
+      for (const row of sessionEvents(sourceId)) {
         const event = JSON.parse(row.document) as WorkEvent;
         if (!event.nativeSessionId || event.tool === 'focus') continue;
-        const id = sessionId(event); const group = groups.get(id);
+        const id = sessionId(event); if (!wanted(sourceId, id, event.nativeSessionId)) continue;
+        const group = groups.get(id);
         if (group) group.push(event); else groups.set(id, [event]);
       }
       for (const [id, unordered] of groups) {
@@ -101,6 +124,7 @@ export function projectSessions(ctx: AppContext, events: WorkEvent[]) {
     }
     ctx.db.run("INSERT INTO settings VALUES ('intervalProjection', '-1') ON CONFLICT(key) DO UPDATE SET value = '-1'");
   });
+  rootsSeen.set(ctx, signature);
 }
 
 export function rebuildSessions(ctx: AppContext) {

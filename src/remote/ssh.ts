@@ -1,5 +1,8 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { assertRecord, DomainError, uuid, type AppContext } from '../core/contracts.js';
@@ -13,9 +16,18 @@ const execute = promisify(execFile);
 export function shellQuote(value: string) { return `'${value.replaceAll("'", "'\\''")}'`; }
 export function validateHost(host: string) { if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(host)) throw new DomainError('INVALID_SSH_HOST'); }
 function absolute(path: string) { if (!path.startsWith('/') || path.length > 4096 || /[\x00-\x1f]/.test(path) || path.split('/').includes('..')) throw new DomainError('INVALID_REMOTE_PATH'); }
+/**
+ * Cada sincronização faz várias chamadas (describe, export, git, arquivos). Sem multiplexação, cada uma abria uma
+ * conexão SSH nova (handshake + autenticação). Uma conexão mestre reaproveitada por 5 min corta esse custo; o socket
+ * fica em ~/.ssh (privado) e, se não der para criá-lo, o ssh segue sem multiplexar.
+ */
+function multiplex(): string[] {
+  const directory = join(homedir(), '.ssh');
+  return existsSync(directory) ? ['-o', 'ControlMaster=auto', '-o', 'ControlPersist=300', '-o', `ControlPath=${join(directory, 'worklog-%C')}`] : [];
+}
 export async function ssh(host: string, argv: string[], options: { input?: Buffer; signal?: AbortSignal; timeout?: number } = {}): Promise<string> {
   validateHost(host);
-  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=yes', host, argv.map(shellQuote).join(' ')];
+  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=yes', ...multiplex(), host, argv.map(shellQuote).join(' ')];
   return new Promise((resolve, reject) => {
     const child = execFile('ssh', args, { timeout: options.timeout ?? 25_000, maxBuffer: 16 * 1024 * 1024, signal: options.signal }, (error, stdout) => error ? reject(new DomainError('SSH_UNAVAILABLE', 503)) : resolve(stdout));
     child.stdin?.on('error', () => {}); child.stdin?.end(options.input);

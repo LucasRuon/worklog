@@ -92,6 +92,10 @@ export async function reconcileRoot(ctx: AppContext, input: ProjectRoot, observa
     const { candidates } = inventory(ctx, root, nested);
     const names = new Set(candidates.map((c) => c.path));
     const previous = ctx.db.all<Tracked>('SELECT * FROM tracked_files WHERE root_id = ?', root.id!);
+    // Estado anterior e acessos carregados uma vez: antes eram 1 SELECT + 1 transação por arquivo sem mudança
+    // (a cada varredura de cada raiz, milhares de idas ao SQLite para não alterar nada).
+    const tracked = new Map(previous.map((p) => [p.path, p]));
+    const allowed = new Set(ctx.db.all<{ path: string }>('SELECT path FROM file_access WHERE root_id = ? AND allowed = 1', root.id!).map((row) => row.path));
     const removed = new Map(previous.filter((p) => !names.has(p.path)).map((p) => [p.path, p]));
     const identityCounts = new Map<string, number>();
     for (const c of candidates) if (c.identity) identityCounts.set(c.identity, (identityCounts.get(c.identity) ?? 0) + 1);
@@ -100,13 +104,13 @@ export async function reconcileRoot(ctx: AppContext, input: ProjectRoot, observa
     const at = new Date().toISOString(); const deadline = Date.now() + 10_000; let bytesRead = 0; let pending = false;
     for (const candidate of candidates) {
       if (Date.now() > deadline) { pending = true; break; }
-      let old = ctx.db.get<Tracked>('SELECT * FROM tracked_files WHERE root_id = ? AND path = ?', root.id!, candidate.path);
+      let old = tracked.get(candidate.path);
       let previousPath: string | null = null;
       if (!old && candidate.identity && identityCounts.get(candidate.identity) === 1) {
         const matching = (removedIdentities.get(candidate.identity) ?? []).filter((p) => removed.has(p.path) && captureDecision(root, p.path, policyFor(ctx)).metadata);
         if (matching.length === 1) { old = matching[0]; previousPath = old!.path; removed.delete(old!.path); }
       }
-      if (old?.fingerprint === candidate.fingerprint && !previousPath) { ctx.db.transaction(() => setFileAccess(ctx, root.id!, candidate.path, true)); continue; }
+      if (old?.fingerprint === candidate.fingerprint && !previousPath) { if (!allowed.has(candidate.path)) ctx.db.transaction(() => setFileAccess(ctx, root.id!, candidate.path, true)); continue; }
       if (bytesRead + Math.min(candidate.size, 2 * 1024 * 1024) > 32 * 1024 * 1024) { pending = true; continue; }
       const captured = readCandidate(ctx, root, candidate); bytesRead += Math.min(candidate.size, 2 * 1024 * 1024);
       const prior = old ? ctx.db.get<{ sha256: string | null; document: string }>('SELECT sha256, document FROM file_revisions WHERE id = ?', old.revision_id) : undefined;
