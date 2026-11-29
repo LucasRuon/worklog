@@ -62,3 +62,38 @@ test('sessões: esperas pelo humano (pergunta, aprovação) saem da execução d
     assert.equal(time.agentWallMs, 40 * 60_000);
   } finally { await f.close(); }
 });
+
+test('sessões: projeção incremental (só sessões tocadas) bate com a reconstrução completa', async () => {
+  const f = await fixture();
+  try {
+    const { mkdir } = await import('node:fs/promises'); const { join } = await import('node:path');
+    const { registerProjectRoot } = await import('../../src/core/projects.js');
+    const executions = () => JSON.stringify(f.ctx.db.all('SELECT * FROM session_executions ORDER BY id'));
+    const step = (...args: Parameters<typeof f.emit>) => projectSessions(f.ctx, [f.emit(...args)]);
+    step('session.start', '2026-11-05T09:00Z', { reason: 'startup' });
+    step('turn.start', '2026-11-05T09:01Z', { turnId: 'a1' });
+    step('session.start', '2026-11-05T09:02Z', { reason: 'startup' }, { nativeSessionId: 'session-two' });
+    step('turn.start', '2026-11-05T09:03Z', { turnId: 'b1' }, { nativeSessionId: 'session-two' });
+    step('session.start', '2026-11-05T09:04Z', { reason: 'subagent' }, { nativeAgentId: 'agente', parentSessionId: 'session-one' });
+    step('turn.end', '2026-11-05T09:06Z', { turnId: 'a1', outcome: 'completed' });
+    step('turn.end', '2026-11-05T09:07Z', { turnId: 'b1', outcome: 'completed' }, { nativeSessionId: 'session-two' });
+    step('session.end', '2026-11-05T09:08Z', { reason: 'subagent' }, { nativeAgentId: 'agente', parentSessionId: 'session-one' });
+    // Evento atrasado de uma sessão já projetada.
+    step('tool.start', '2026-11-05T09:02Z', { toolName: 'Bash', toolUseId: 't1' });
+    step('tool.end', '2026-11-05T09:03Z', { toolName: 'Bash', toolUseId: 't1', outcome: 'completed' });
+    const incremental = JSON.stringify(listSessions(f.ctx, f.filter)); const spans = executions();
+    assert.equal(listSessions(f.ctx, f.filter).length, 3);
+    rebuildSessions(f.ctx);
+    assert.equal(JSON.stringify(listSessions(f.ctx, f.filter)), incremental);
+    assert.equal(executions(), spans);
+    // Raiz nova muda o projeto de sessões antigas: a mudança de raízes força a reprojeção da fonte inteira.
+    const sub = join(f.root, 'sub'); await mkdir(sub);
+    step('session.start', '2026-11-05T11:00Z', { reason: 'startup' }, { nativeSessionId: 'session-three', cwd: sub });
+    const before = listSessions(f.ctx, { ...f.filter, includeUnassigned: true }).find((s) => s.nativeSessionId === 'session-three')!.projectId;
+    const other = registerProjectRoot(f.ctx, { projectName: 'Sub', deviceId: f.ctx.config.deviceId, path: sub });
+    assert.notEqual(before, other);
+    step('turn.start', '2026-11-05T11:01Z', { turnId: 'c1' });
+    const sessions = listSessions(f.ctx, { ...f.filter, includeUnassigned: true });
+    assert.equal(sessions.find((s) => s.nativeSessionId === 'session-three')!.projectId, other);
+  } finally { await f.close(); }
+});
