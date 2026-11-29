@@ -155,12 +155,12 @@ test('configurações: efeito do idle com probe controlado', async () => {
       const stop = startFocusObserver(ctx);
       try {
         await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.idle'").n, 0);
-        idleMs = 60000; mock.timers.tick(5000); await setImmediate();
+        idleMs = 60000; mock.timers.tick(15000); await setImmediate();
         const events = ctx.db.all("SELECT document FROM events WHERE type = 'machine.idle'"); assert.equal(events.length, 1); assert.equal(JSON.parse(events[0].document).payload.reason, 'idle');
         assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 1);
-        mock.timers.tick(5000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 1);
-        idleMs = 100; mock.timers.tick(5000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 2);
-        mock.timers.tick(5000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 2);
+        mock.timers.tick(15000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 1);
+        idleMs = 100; mock.timers.tick(15000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 2);
+        mock.timers.tick(15000); await setImmediate(); assert.equal(ctx.db.get("SELECT count(*) n FROM events WHERE type = 'machine.resume'").n, 2);
         // Coletor caiu há 1 min com o humano presente: a nova execução encerra a presença na última amostra gravada.
         await stop(); const lastBeat = Date.now() - 60000; ctx.db.run("UPDATE settings SET value = ? WHERE key = 'focusHeartbeat'", String(lastBeat));
         const again = startFocusObserver(ctx); await setImmediate(); await again();

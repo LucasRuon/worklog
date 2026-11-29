@@ -40,10 +40,17 @@ export function synchronize(ctx: AppContext, options: { forceObservers?: boolean
     queue = drainQueue(ctx);
     ctx.db.run("INSERT INTO settings VALUES ('collectorStatus', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", queue.rejected ? 'rejected-events' : observers.some((observer) => observer.status === 'error') ? 'observer-error' : 'ok');
   } catch { ctx.db.run("INSERT INTO settings VALUES ('collectorStatus', 'error') ON CONFLICT(key) DO UPDATE SET value = 'error'"); }
-  const rows = ctx.db.all<{ document: string }>('SELECT e.document FROM events e LEFT JOIN event_projects p ON p.event_id = e.event_id WHERE p.event_id IS NULL ORDER BY e.rowid LIMIT 1000');
+  // event_projects só recebe upserts (nunca é apagada), então tudo até `top` já projetado continua projetado:
+  // a varredura completa de events a cada ciclo custava ~0,2 s de CPU por segundo com ~100 mil eventos.
+  const top = ctx.db.get<{ id: number | null }>('SELECT max(rowid) AS id FROM events')?.id ?? 0;
+  const after = projectedThrough.get(ctx) ?? 0;
+  if (top <= after) return { ...queue, observers };
+  const rows = ctx.db.all<{ document: string }>('SELECT e.document FROM events e LEFT JOIN event_projects p ON p.event_id = e.event_id WHERE e.rowid > ? AND e.rowid <= ? AND p.event_id IS NULL ORDER BY e.rowid LIMIT 1000', after, top);
   projectSessions(ctx, rows.map((row) => JSON.parse(row.document) as WorkEvent));
+  if (rows.length < 1000) projectedThrough.set(ctx, top);
   return { ...queue, observers };
 }
+const projectedThrough = new WeakMap<AppContext, number>();
 
 export function filterFromUrl(ctx: AppContext, url: URL): ReportFilter {
   const query = url.searchParams; const timezone = query.get('timezone') ?? ctx.config.timezone;

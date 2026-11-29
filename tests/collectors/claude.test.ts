@@ -10,6 +10,7 @@ import { registerProjectRoot } from '../../src/core/projects.js';
 import { registerSource } from '../../src/collectors/source-config.js';
 import { configureClaudeHooks } from '../../src/cli/hooks.js';
 import { normalizeClaude, queueClaude, drainQueue } from '../../src/collectors/claude.js';
+import { synchronize } from '../../src/server/routes.js';
 
 test('Claude: merge/removal preserva configuração e fila funciona sem banco/UI', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'worklog-claude-'));
@@ -49,5 +50,46 @@ test('Claude: merge/removal preserva configuração e fila funciona sem banco/UI
     assert.equal(drainQueue(ctx).duplicates, 2);
     await configureClaudeHooks(configPath, 'remove', { ctx, sourceId: source.id });
     assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), original);
+  } finally { await ctx.shutdown(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('Fila: conflito de identidade rejeita só o arquivo e a projeção incremental pega eventos novos', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'worklog-fila-'));
+  const dataDir = join(directory, 'data');
+  const root = join(directory, 'repo'); await mkdir(join(root, 'sub'), { recursive: true });
+  execFileSync('git', ['init', '-q', root]);
+  let ctx = await openStore(dataDir);
+  const source = { id: randomUUID(), deviceId: ctx.config.deviceId, installationId: ctx.config.installationId, tool: 'claude' as const, profile: 'test', configPath: join(directory, 'settings.json'), version: '2.1.318', enabled: true };
+  registerProjectRoot(ctx, { projectName: 'Fila', deviceId: ctx.config.deviceId, path: root });
+  registerSource(ctx, source);
+  await ctx.shutdown();
+  try {
+    const base = { session_id: 'sessao', timestamp: '2026-11-23T13:00:00.000Z', hook_event_name: 'SessionStart', source: 'startup' };
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'mesmo' }), 1);
+    ctx = await openStore(dataDir);
+    assert.equal(drainQueue(ctx).inserted, 1);
+    const projected = () => ctx.db.get<{ n: number }>('SELECT count(*) n FROM events e LEFT JOIN event_projects p ON p.event_id = e.event_id WHERE p.event_id IS NULL')!.n;
+    synchronize(ctx); assert.equal(projected(), 0);
+    // Mesmo eventId com outro cwd (caso real: worktree do OpenCode). No mesmo arquivo, um evento válido depois do
+    // conflito; e outro arquivo válido atrás na fila. Nenhum dos dois pode ficar preso.
+    const queue = join(dataDir, 'queue');
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: join(root, 'sub'), event_id: 'mesmo' }), 1);
+    const [conflicting] = await readdir(queue);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'junto' }), 1);
+    const companion = (await readdir(queue)).find((name) => name !== conflicting)!;
+    const mixed = JSON.parse(await readFile(join(queue, conflicting!), 'utf8'));
+    mixed.events.push(JSON.parse(await readFile(join(queue, companion), 'utf8')).events[0]);
+    await writeFile(join(queue, conflicting!), JSON.stringify(mixed)); await rm(join(queue, companion));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'depois' }), 1);
+    const drained = drainQueue(ctx);
+    assert.equal(drained.inserted, 2); assert.equal(drained.rejected, 1); assert.equal(drained.pending, 0);
+    assert.equal((await readdir(queue)).filter((name) => name.endsWith('.json.rejected')).length, 1);
+    assert.equal(ctx.db.get<{ n: number }>('SELECT count(*) n FROM events')!.n, 3);
+    assert.equal(projected(), 2);
+    synchronize(ctx); assert.equal(projected(), 0);
+    assert.equal(queueClaude(dataDir, source.id, { ...base, cwd: root, event_id: 'terceiro' }), 1);
+    synchronize(ctx); assert.equal(projected(), 0);
   } finally { await ctx.shutdown(); await rm(directory, { recursive: true, force: true }); }
 });

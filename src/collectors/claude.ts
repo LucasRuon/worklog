@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { assertRecord, exactKeys, utc, type AppContext, type EventInput, type SourceRegistration, type ProjectRoot } from '../core/contracts.js';
+import { assertRecord, exactKeys, utc, DomainError, type AppContext, type EventInput, type SourceRegistration, type ProjectRoot } from '../core/contracts.js';
 import { normalizeEvent } from '../core/policy.js';
 import { readPrivate } from '../core/private-files.js';
 import { appendEvent, validateEvent } from '../core/events.js';
@@ -144,8 +144,23 @@ export function drainQueue(ctx: AppContext, limit = 500): { inserted: number; du
       processedFiles++; continue;
     }
     if (processedEvents + events.length > limit) break;
+    // Conflito de identidade (mesmo eventId já gravado com outro conteúdo, ex.: mesmo turno visto do repositório e de um
+    // worktree) é do evento, não da fila: antes abortava a drenagem inteira e o mesmo arquivo voltava à frente a cada
+    // ciclo, travando a fila. O registro existente prevalece, os demais eventos do arquivo seguem e o arquivo fica como
+    // evidência (.rejected). Erros de banco continuam subindo.
+    // Outro erro de domínio (fonte/instalação inválida) invalida o restante do arquivo, sem travar a fila.
+    let conflicts = 0; let invalid = false;
     for (const event of events) {
-      const result = appendEvent(ctx, event); inserted += result.inserted; duplicates += result.duplicates;
+      try { const result = appendEvent(ctx, event); inserted += result.inserted; duplicates += result.duplicates; }
+      catch (error) {
+        if (!(error instanceof DomainError)) throw error;
+        if (error.code === 'EVENT_IDENTITY_CONFLICT') { conflicts++; continue; }
+        invalid = true; break;
+      }
+    }
+    if (conflicts || invalid) {
+      try { renameSync(path, `${path}.rejected`); rejected++; } catch (missing) { if ((missing as NodeJS.ErrnoException).code !== 'ENOENT') throw missing; }
+      processedFiles++; processedEvents += events.length; continue;
     }
     try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     processedFiles++; processedEvents += events.length;

@@ -39,6 +39,10 @@ export async function probeMachine(): Promise<{ status: 'observed' | 'unavailabl
   } catch { return { status: 'unavailable', idleMs: 0, locked: false }; }
 }
 
+/** Amostra de ociosidade (2 `ioreg` por amostra). Ociosidade mínima é 1 min, então 15 s bastam; antes eram 5 s. */
+const focusIntervalMs = 15_000;
+/** Intervalo sem amostra tratado como sono/pausa: 3 amostras perdidas. */
+const focusSleepGapMs = 45_000;
 export function startFocusObserver(ctx: AppContext) {
   // Última amostra gravada por uma execução anterior: se o coletor caiu ou foi reiniciado, a primeira amostra
   // trata o intervalo como pausa (como no sono) e a presença não atravessa o período sem observação.
@@ -55,7 +59,7 @@ export function startFocusObserver(ctx: AppContext) {
       if (stopped) return;
       ctx.db.run("INSERT INTO settings VALUES ('focusObservation', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", signal.status);
       const now = Date.now();
-      const asleep = now - previousAt > 15_000;
+      const asleep = now - previousAt > focusSleepGapMs;
       const inactive = signal.status === 'observed' && (signal.locked || signal.idleMs >= operatingConfig(ctx).idleMs);
       const sourceId = stableId(ctx.config.installationId, 'focus');
       const base = { schemaVersion: 1 as const, deviceId: ctx.config.deviceId, installationId: ctx.config.installationId, sourceId, tool: 'focus' as const };
@@ -73,7 +77,7 @@ export function startFocusObserver(ctx: AppContext) {
       idle = inactive; previousAt = now; beat(now);
     } finally { busy = false; }
   }
-  const timer = setInterval(() => { if (!busy) pending = poll().catch(() => { /* Diagnóstico sem payload; a próxima amostra pode recuperar. */ }); }, 5000);
+  const timer = setInterval(() => { if (!busy) pending = poll().catch(() => { /* Diagnóstico sem payload; a próxima amostra pode recuperar. */ }); }, focusIntervalMs);
   timer.unref();
   pending = poll().catch(() => {});
   return async () => { stopped = true; clearInterval(timer); await pending; };
